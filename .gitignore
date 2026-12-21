@@ -1,0 +1,7 @@
+xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+.DS_Store
+Secrets.swift
+*.xcconfig
