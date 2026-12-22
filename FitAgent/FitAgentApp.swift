@@ -7,6 +7,6 @@ struct FitAgentApp: App {
         WindowGroup {
             ContentView()
         }
-        .modelContainer(for: Exercise.self)
+        .modelContainer(for: [Exercise.self, PlanItem.self, SavedMove.self])
     }
 }

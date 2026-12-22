@@ -25,6 +25,15 @@ struct HealthSnapshot {
     }
 }
 
+// 某一天的身体数据，趋势页用
+struct DayHealth {
+    let day: Date
+    let sleepHours: Double?
+    let hrv: Double?
+    let activeCalories: Double?     // 活动消耗，不含基础代谢
+    let workoutMinutes: Double?
+}
+
 @Observable
 final class HealthManager {
     enum Status {
@@ -83,7 +92,8 @@ final class HealthManager {
 
         do {
             var result = HealthSnapshot()
-            result.sleepHours = try await sleepHours(today: today, now: now)
+            let asleep = try await asleepSamples(from: today.addingTimeInterval(-6 * 3600), to: now)
+            result.sleepHours = sleepHours(in: asleep, today: today, now: now)
             result.hrv = try await statistics(.heartRateVariabilitySDNN, from: now.addingTimeInterval(-86_400),
                                               to: now, options: .discreteAverage)?
                 .averageQuantity()?.doubleValue(for: ms)
@@ -104,6 +114,51 @@ final class HealthManager {
         }
     }
 
+    // 最近 count 天，每天的睡眠、平均 HRV、活动消耗和训练时长
+    func history(days count: Int) async throws -> [DayHealth] {
+        let now = Date.now
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        guard let first = calendar.date(byAdding: .day, value: -(count - 1), to: today) else { return [] }
+
+        let sleep = try await asleepSamples(from: first.addingTimeInterval(-6 * 3600), to: now)
+        let range = HKQuery.predicateForSamples(withStart: first, end: now)
+        let hrv = try await HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: HKQuantityType(.heartRateVariabilitySDNN), predicate: range),
+            options: .discreteAverage,
+            anchorDate: first,
+            intervalComponents: DateComponents(day: 1)
+        ).result(for: store)
+
+        let calories = try await HKStatisticsCollectionQueryDescriptor(
+            predicate: .quantitySample(type: HKQuantityType(.activeEnergyBurned), predicate: range),
+            options: .cumulativeSum,
+            anchorDate: first,
+            intervalComponents: DateComponents(day: 1)
+        ).result(for: store)
+
+        let workouts = try await HKSampleQueryDescriptor(
+            predicates: [.workout(range)],
+            sortDescriptors: [SortDescriptor(\.startDate)]
+        ).result(for: store)
+        var minutes: [Date: Double] = [:]
+        for workout in workouts {
+            minutes[calendar.startOfDay(for: workout.startDate), default: 0] += workout.duration / 60
+        }
+
+        return (0..<count).compactMap { offset -> DayHealth? in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: first) else { return nil }
+            return DayHealth(
+                day: day,
+                sleepHours: sleepHours(in: sleep, today: day, now: now),
+                hrv: hrv.statistics(for: day)?.averageQuantity()?
+                    .doubleValue(for: HKUnit.secondUnit(with: .milli)),
+                activeCalories: calories.statistics(for: day)?.sumQuantity()?
+                    .doubleValue(for: .kilocalorie()),
+                workoutMinutes: minutes[day])
+        }
+    }
+
     // 平均值 / 总和 / 最近值，都由系统统计，手机和手表重复的记录会自动去重
     private func statistics(_ id: HKQuantityTypeIdentifier, from start: Date, to end: Date,
                             options: HKStatisticsOptions) async throws -> HKStatistics? {
@@ -118,18 +173,20 @@ final class HealthManager {
         }
     }
 
-    // 昨晚睡眠：昨天 18:00 到今天 12:00，只算真正睡着的时间
-    private func sleepHours(today: Date, now: Date) async throws -> Double? {
-        let start = today.addingTimeInterval(-6 * 3600)
-        let end = min(now, today.addingTimeInterval(12 * 3600))
+    // 真正睡着的记录（不含躺在床上和醒着的时间）
+    private func asleepSamples(from start: Date, to end: Date) async throws -> [HKCategorySample] {
         let range = HKQuery.predicateForSamples(withStart: start, end: end)
         let descriptor = HKSampleQueryDescriptor(
             predicates: [.categorySample(type: HKCategoryType(.sleepAnalysis), predicate: range)],
             sortDescriptors: [SortDescriptor(\.startDate)])
         let asleep = Set(HKCategoryValueSleepAnalysis.allAsleepValues.map(\.rawValue))
-        let samples = try await descriptor.result(for: store).filter { asleep.contains($0.value) }
+        return try await descriptor.result(for: store).filter { asleep.contains($0.value) }
+    }
 
-        // 多个来源的记录可能重叠，重叠部分只算一次
+    // 某一晚的睡眠：前一天 18:00 到当天 12:00。多个来源重叠的部分只算一次
+    private func sleepHours(in samples: [HKCategorySample], today: Date, now: Date) -> Double? {
+        let start = today.addingTimeInterval(-6 * 3600)
+        let end = min(now, today.addingTimeInterval(12 * 3600))
         var total: TimeInterval = 0
         var coveredUntil = start
         for sample in samples {
