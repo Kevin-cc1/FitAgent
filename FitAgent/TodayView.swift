@@ -8,6 +8,7 @@ struct TodayView: View {
     @State private var showReason = false
     @State private var showAdd = false
     @State private var editing: Exercise?
+    @State private var health = HealthManager()
 
     // 只显示今天的动作，按顺序排列
     init() {
@@ -47,9 +48,11 @@ struct TodayView: View {
         .listStyle(.plain)
         .scrollIndicators(.hidden)
         .safeAreaInset(edge: .bottom) { bottomButton }
+        .task { await health.start() }
+        .refreshable { await health.start() }
         .sheet(isPresented: $showReason) {
-            ReasonSheet()
-                .presentationDetents([.medium])
+            HealthSheet(snapshot: health.snapshot)
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAdd) {
@@ -70,25 +73,56 @@ struct TodayView: View {
             Text("今天适合\n练上肢")
                 .font(.system(size: 44, weight: .heavy))
 
-            HStack(spacing: 8) {
-                Circle().fill(.green).frame(width: 8, height: 8)
-                Text("恢复 78 · 睡得不错")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Button {
-                showReason = true
-            } label: {
-                HStack(spacing: 4) {
-                    Text("为什么？")
-                    Image(systemName: "chevron.right").font(.caption.weight(.bold))
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Theme.accent)
-            }
-            .buttonStyle(.borderless)
+            healthStatus
         }
+    }
+
+    // MARK: - 手表数据状态
+    @ViewBuilder
+    private var healthStatus: some View {
+        switch health.status {
+        case .checking, .loading:
+            statusText("正在读取健康数据…")
+        case .unavailable:
+            statusText("这台设备不支持健康数据")
+        case .failed:
+            statusText("读取失败，下拉可以重试")
+        case .needsPermission:
+            linkButton("连接健康数据") { Task { await health.connect() } }
+        case .ready:
+            statusText(healthSummary)
+            linkButton("查看身体数据") { showReason = true }
+        }
+    }
+
+    private var healthSummary: String {
+        var parts: [String] = []
+        if let sleep = health.snapshot.sleepHours {
+            parts.append("睡眠 \(sleep.formatted(.number.precision(.fractionLength(1)))) 小时")
+        }
+        if let hrv = health.snapshot.hrv {
+            parts.append("HRV \(Int(hrv.rounded())) ms")
+        }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        return health.snapshot.isEmpty ? "暂无健康数据" : "暂无睡眠和 HRV 数据"
+    }
+
+    private func statusText(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+    }
+
+    private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "chevron.right").font(.caption.weight(.bold))
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Theme.accent)
+        }
+        .buttonStyle(.borderless)
     }
 
     // MARK: - 「今日训练」标题行
@@ -232,19 +266,57 @@ struct ExerciseRow: View {
     }
 }
 
-// MARK: - 「为什么？」面板（暂时是假数据）
-struct ReasonSheet: View {
+// MARK: - 身体数据面板（来自 HealthKit 的真实数据）
+struct HealthSheet: View {
+    let snapshot: HealthSnapshot
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("为什么这样安排").font(.title2.bold())
-            ReasonRow(icon: "bed.double.fill", title: "睡眠 7.2 小时", note: "比你的 7 天平均多 0.4 小时")
-            ReasonRow(icon: "waveform.path.ecg", title: "HRV 52 ms", note: "处于正常范围，恢复良好")
-            ReasonRow(icon: "figure.strengthtraining.traditional", title: "昨天练了腿", note: "今天换上肢，让下肢休息")
-            Spacer()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("身体数据").font(.title2.bold())
+
+                ReasonRow(icon: "bed.double.fill", title: "昨晚睡眠",
+                          note: snapshot.sleepHours.map {
+                              "\($0.formatted(.number.precision(.fractionLength(1)))) 小时"
+                          } ?? "暂无数据")
+                ReasonRow(icon: "waveform.path.ecg", title: "HRV", note: hrvNote)
+                ReasonRow(icon: "heart.fill", title: "静息心率",
+                          note: whole(snapshot.restingHeartRate, unit: "次/分"))
+                ReasonRow(icon: "flame.fill", title: "今日活动消耗",
+                          note: whole(snapshot.activeCalories, unit: "千卡"))
+
+                if snapshot.workouts.isEmpty {
+                    ReasonRow(icon: "figure.strengthtraining.traditional", title: "今日训练记录", note: "暂无数据")
+                }
+                ForEach(snapshot.workouts) { workout in
+                    ReasonRow(icon: "figure.strengthtraining.traditional", title: "今日训练记录",
+                              note: workoutNote(workout))
+                }
+            }
+            .padding(24)
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(24)
-        .padding(.top, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var hrvNote: String {
+        guard let hrv = snapshot.hrv else { return "暂无数据" }
+        var text = "\(Int(hrv.rounded())) ms"
+        if let week = snapshot.hrvWeekAverage {
+            text += " · 7 天平均 \(Int(week.rounded())) ms"
+        }
+        return text
+    }
+
+    private func whole(_ value: Double?, unit: String) -> String {
+        value.map { "\(Int($0.rounded())) \(unit)" } ?? "暂无数据"
+    }
+
+    private func workoutNote(_ workout: WorkoutInfo) -> String {
+        var parts = ["\(Int(workout.minutes.rounded())) 分钟"]
+        if let calories = workout.calories { parts.append("\(Int(calories.rounded())) 千卡") }
+        if let rate = workout.averageHeartRate { parts.append("平均心率 \(Int(rate.rounded()))") }
+        return parts.joined(separator: " · ")
     }
 }
 
