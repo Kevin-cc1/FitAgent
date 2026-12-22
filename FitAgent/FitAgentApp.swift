@@ -1,11 +1,5 @@
-//
-//  FitAgentApp.swift
-//  FitAgent
-//
-//  Created by 刘跃辉 on 21/12/26.
-//
-
 import SwiftUI
+import SwiftData
 
 @main
 struct FitAgentApp: App {
@@ -13,5 +7,6 @@ struct FitAgentApp: App {
         WindowGroup {
             ContentView()
         }
+        .modelContainer(for: Exercise.self)
     }
 }
